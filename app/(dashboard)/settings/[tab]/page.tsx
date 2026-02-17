@@ -13,6 +13,7 @@ import AutoCloseSetting from "../customers/autoCloseSetting";
 import CustomerSetting from "../customers/customerSetting";
 import ConnectSupportEmail from "../integrations/connectSupportEmail";
 import GitHubSetting from "../integrations/githubSetting";
+import GoogleChatSetting from "../integrations/googleChatSetting";
 import SlackSetting from "../integrations/slackSetting";
 import KnowledgeSetting from "../knowledge/knowledgeSetting";
 import MailboxSetting from "../preferences/mailboxSetting";
@@ -66,6 +67,7 @@ export default function TabsPage() {
         <>
           <ToolSetting />
           <SlackSetting mailbox={mailbox} />
+          <GoogleChatSetting mailbox={mailbox} />
           <GitHubSetting mailbox={mailbox} />
           <ConnectSupportEmail />
         </>

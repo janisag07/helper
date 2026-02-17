@@ -6,6 +6,7 @@ import { TIME_ZONE } from "@/jobs/generateDailyReports";
 import { triggerEvent } from "@/jobs/trigger";
 import { getMailbox } from "@/lib/data/mailbox";
 import { getMemberStats, MemberStats } from "@/lib/data/stats";
+import { postGoogleChatMessage } from "@/lib/googleChat/client";
 import { getSlackUsersByEmail, postSlackMessage } from "@/lib/slack/client";
 
 const formatDateRange = (start: Date, end: Date) => {
@@ -14,30 +15,34 @@ const formatDateRange = (start: Date, end: Date) => {
 
 export async function generateWeeklyReports() {
   const mailbox = await getMailbox();
-  if (!mailbox?.slackBotToken || !mailbox.slackAlertChannel) return;
+  const hasSlack = !!(mailbox?.slackBotToken && mailbox?.slackAlertChannel);
+  const hasGoogleChat = !!mailbox?.googleChatWebhookUrl;
+  if (!hasSlack && !hasGoogleChat) return;
 
   await triggerEvent("reports/weekly", {});
 }
 
 export const generateMailboxWeeklyReport = async () => {
   const mailbox = await getMailbox();
-  if (!mailbox) {
-    return;
+  if (!mailbox) return;
+
+  const hasSlack = !!(mailbox.slackBotToken && mailbox.slackAlertChannel);
+  const hasGoogleChat = !!mailbox.googleChatWebhookUrl;
+  if (!hasSlack && !hasGoogleChat) return;
+
+  if (hasSlack) {
+    await generateMailboxReport({
+      mailbox,
+      slackBotToken: mailbox.slackBotToken!,
+      slackAlertChannel: mailbox.slackAlertChannel!,
+    });
   }
 
-  // drizzle doesn't appear to do any type narrowing, even though we've filtered for non-null values
-  // @see https://github.com/drizzle-team/drizzle-orm/issues/2956
-  if (!mailbox.slackBotToken || !mailbox.slackAlertChannel) {
-    return;
+  if (hasGoogleChat) {
+    await generateMailboxGoogleChatReport({ mailbox });
   }
 
-  const result = await generateMailboxReport({
-    mailbox,
-    slackBotToken: mailbox.slackBotToken,
-    slackAlertChannel: mailbox.slackAlertChannel,
-  });
-
-  return result;
+  return "Report sent";
 };
 
 export async function generateMailboxReport({
@@ -99,28 +104,18 @@ export async function generateMailboxReport({
   if (allMembersData.activeLines.length > 0) {
     blocks.push({
       type: "section",
-      text: {
-        type: "mrkdwn",
-        text: "*Team members:*",
-      },
+      text: { type: "mrkdwn", text: "*Team members:*" },
     });
-
     blocks.push({
       type: "section",
-      text: {
-        type: "mrkdwn",
-        text: allMembersData.activeLines.join("\n"),
-      },
+      text: { type: "mrkdwn", text: allMembersData.activeLines.join("\n") },
     });
   }
 
   if (allMembersData.inactiveList) {
     blocks.push({
       type: "section",
-      text: {
-        type: "mrkdwn",
-        text: `*No tickets answered:* ${allMembersData.inactiveList}`,
-      },
+      text: { type: "mrkdwn", text: `*No tickets answered:* ${allMembersData.inactiveList}` },
     });
   }
 
@@ -135,10 +130,7 @@ export async function generateMailboxReport({
   if (summaryParts.length > 0) {
     blocks.push({
       type: "section",
-      text: {
-        type: "mrkdwn",
-        text: summaryParts.join("\n"),
-      },
+      text: { type: "mrkdwn", text: summaryParts.join("\n") },
     });
   }
 
@@ -148,6 +140,52 @@ export async function generateMailboxReport({
     blocks,
   });
 
+  return "Report sent";
+}
+
+async function generateMailboxGoogleChatReport({ mailbox }: { mailbox: typeof mailboxes.$inferSelect }) {
+  if (!mailbox.googleChatWebhookUrl) return;
+
+  const now = toZonedTime(new Date(), TIME_ZONE);
+  const lastWeekStart = subWeeks(startOfWeek(now, { weekStartsOn: 0 }), 1);
+  const lastWeekEnd = subWeeks(endOfWeek(now, { weekStartsOn: 0 }), 1);
+
+  const stats = await getMemberStats({
+    startDate: lastWeekStart,
+    endDate: lastWeekEnd,
+  });
+
+  if (!stats.length) return "No stats found";
+
+  const membersData = processAllMembers(stats, new Map<string, string>());
+
+  const totalReplies = stats.reduce((sum, m) => sum + m.replyCount, 0);
+  const activeCount = stats.filter((m) => m.replyCount > 0).length;
+  const peopleText = activeCount === 1 ? "person" : "people";
+
+  const lines = [
+    `*${formatDateRange(lastWeekStart, lastWeekEnd)}*`,
+    `Last week in the ${mailbox.name} mailbox:`,
+    "",
+  ];
+
+  if (membersData.activeLines.length > 0) {
+    lines.push("*Team members:*");
+    lines.push(...membersData.activeLines);
+    lines.push("");
+  }
+
+  if (membersData.inactiveList) {
+    lines.push(`*No tickets answered:* ${membersData.inactiveList}`);
+    lines.push("");
+  }
+
+  if (totalReplies > 0) {
+    lines.push("───────────────");
+    lines.push(`*Total replies:* ${totalReplies.toLocaleString()} from ${activeCount} ${peopleText}`);
+  }
+
+  await postGoogleChatMessage(mailbox.googleChatWebhookUrl, lines.join("\n"));
   return "Report sent";
 }
 

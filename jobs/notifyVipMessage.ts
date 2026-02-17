@@ -1,10 +1,12 @@
 import { eq } from "drizzle-orm";
+import { getBaseUrl } from "@/components/constants";
 import { db } from "@/db/client";
 import { conversationMessages, conversations } from "@/db/schema";
 import { ensureCleanedUpText } from "@/lib/data/conversationMessage";
 import { getMailbox } from "@/lib/data/mailbox";
 import { getPlatformCustomer } from "@/lib/data/platformCustomer";
 import { getBasicProfileById } from "@/lib/data/user";
+import { postGoogleChatMessage } from "@/lib/googleChat/client";
 import { postVipMessageToSlack, updateVipMessageInSlack } from "@/lib/slack/vipNotifications";
 import { assertDefinedOrRaiseNonRetriableError } from "./utils";
 
@@ -102,7 +104,46 @@ async function handleVipSlackMessage(message: MessageWithConversationAndMailbox)
   return "Posted";
 }
 
+async function handleVipGoogleChatMessage(message: MessageWithConversationAndMailbox) {
+  const conversation = assertDefinedOrRaiseNonRetriableError(message.conversation);
+  const mailbox = assertDefinedOrRaiseNonRetriableError(await getMailbox());
+
+  if (conversation.isPrompt) return "Not posted, prompt conversation";
+  if (!conversation.emailFrom) return "Not posted, anonymous conversation";
+
+  const platformCustomer = await getPlatformCustomer(conversation.emailFrom);
+  if (!platformCustomer?.isVip) return "Not posted, not a VIP customer";
+  if (!mailbox.googleChatWebhookUrl) return "Not posted, mailbox not linked to Google Chat";
+
+  if (message.role !== "user") return "Not posted, not a user message";
+
+  const cleanedUpText = await ensureCleanedUpText(message);
+  const conversationUrl = `${getBaseUrl()}/conversations?id=${conversation.slug}`;
+
+  const text = [
+    `🔔 *VIP message from ${platformCustomer.name || conversation.emailFrom}*`,
+    "",
+    `*Subject:* ${conversation.subject ?? "No subject"}`,
+    "",
+    cleanedUpText.slice(0, 500) + (cleanedUpText.length > 500 ? "..." : ""),
+    "",
+    `<${conversationUrl}|View conversation>`,
+  ].join("\n");
+
+  await postGoogleChatMessage(mailbox.googleChatWebhookUrl, text);
+  return "Posted to Google Chat";
+}
+
 export const notifyVipMessage = async ({ messageId }: { messageId: number }) => {
   const message = assertDefinedOrRaiseNonRetriableError(await fetchConversationMessage(messageId));
-  return await handleVipSlackMessage(message);
+
+  const results: string[] = [];
+
+  const slackResult = await handleVipSlackMessage(message);
+  results.push(slackResult);
+
+  const googleChatResult = await handleVipGoogleChatMessage(message);
+  results.push(googleChatResult);
+
+  return results.join("; ");
 };

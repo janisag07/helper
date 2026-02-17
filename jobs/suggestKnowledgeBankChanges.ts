@@ -7,6 +7,7 @@ import { conversationMessages, faqs, mailboxes } from "@/db/schema";
 import { assertDefinedOrRaiseNonRetriableError } from "@/jobs/utils";
 import { generateKnowledgeBankSuggestion } from "@/lib/ai/knowledgeBankSuggestions";
 import { getMailbox } from "@/lib/data/mailbox";
+import { postGoogleChatMessage } from "@/lib/googleChat/client";
 import { postSlackMessage } from "@/lib/slack/client";
 import { getSuggestedEditButtons } from "@/lib/slack/shared";
 
@@ -90,8 +91,11 @@ export const suggestKnowledgeBankChanges = async ({
 };
 
 const notifySuggestedEdit = async (faq: typeof faqs.$inferSelect, mailbox: typeof mailboxes.$inferSelect) => {
-  if (!mailbox.slackBotToken || !mailbox.slackAlertChannel) {
-    return "Not posted, mailbox not linked to Slack or missing alert channel";
+  const hasSlack = !!(mailbox.slackBotToken && mailbox.slackAlertChannel);
+  const hasGoogleChat = !!mailbox.googleChatWebhookUrl;
+
+  if (!hasSlack && !hasGoogleChat) {
+    return "Not posted, mailbox not linked to Slack or Google Chat";
   }
 
   let originalContent = "";
@@ -102,31 +106,41 @@ const notifySuggestedEdit = async (faq: typeof faqs.$inferSelect, mailbox: typeo
     originalContent = replacementFaq?.content ?? "";
   }
 
-  const messageTs = await postSlackMessage(mailbox.slackBotToken, {
-    blocks: [
-      {
-        type: "section",
-        text: {
-          type: "mrkdwn",
-          text: originalContent
-            ? `💡 New suggested edit for the knowledge bank\n\n*Suggested content:*\n${faq.content}\n\n*This will overwrite the current entry:*\n${originalContent}`
-            : `💡 New suggested addition to the knowledge bank\n\n*Suggested content:*\n${faq.content}`,
+  if (hasSlack) {
+    const messageTs = await postSlackMessage(mailbox.slackBotToken!, {
+      blocks: [
+        {
+          type: "section",
+          text: {
+            type: "mrkdwn",
+            text: originalContent
+              ? `💡 New suggested edit for the knowledge bank\n\n*Suggested content:*\n${faq.content}\n\n*This will overwrite the current entry:*\n${originalContent}`
+              : `💡 New suggested addition to the knowledge bank\n\n*Suggested content:*\n${faq.content}`,
+          },
         },
-      },
-      {
-        type: "section",
-        text: {
-          type: "mrkdwn",
-          text: `<${getBaseUrl()}/settings/knowledge|View knowledge bank>`,
+        {
+          type: "section",
+          text: {
+            type: "mrkdwn",
+            text: `<${getBaseUrl()}/settings/knowledge|View knowledge bank>`,
+          },
         },
-      },
-      getSuggestedEditButtons(faq.id),
-    ],
-    channel: mailbox.slackAlertChannel,
-  });
+        getSuggestedEditButtons(faq.id),
+      ],
+      channel: mailbox.slackAlertChannel!,
+    });
 
-  await db
-    .update(faqs)
-    .set({ slackChannel: mailbox.slackAlertChannel, slackMessageTs: messageTs })
-    .where(eq(faqs.id, faq.id));
+    await db
+      .update(faqs)
+      .set({ slackChannel: mailbox.slackAlertChannel!, slackMessageTs: messageTs })
+      .where(eq(faqs.id, faq.id));
+  }
+
+  if (hasGoogleChat) {
+    const text = originalContent
+      ? `💡 New suggested edit for the knowledge bank\n\n*Suggested content:*\n${faq.content}\n\n*This will overwrite the current entry:*\n${originalContent}\n\nView knowledge bank: ${getBaseUrl()}/settings/knowledge`
+      : `💡 New suggested addition to the knowledge bank\n\n*Suggested content:*\n${faq.content}\n\nView knowledge bank: ${getBaseUrl()}/settings/knowledge`;
+
+    await postGoogleChatMessage(mailbox.googleChatWebhookUrl!, text);
+  }
 };

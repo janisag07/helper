@@ -6,6 +6,7 @@ import { db } from "@/db/client";
 import { conversations, userProfiles } from "@/db/schema";
 import { authUsers } from "@/db/supabaseSchema/auth";
 import { getMailbox } from "@/lib/data/mailbox";
+import { postGoogleChatMessage } from "@/lib/googleChat/client";
 import { getSlackUsersByEmail, postSlackMessage } from "@/lib/slack/client";
 
 export function formatDuration(start: Date): string {
@@ -32,7 +33,9 @@ export const checkAssignedTicketResponseTimes = async (now = new Date()) => {
   if (isWeekend(now)) return { success: true, skipped: "weekend" };
 
   const mailbox = await getMailbox();
-  if (!mailbox?.slackBotToken || !mailbox.slackAlertChannel) return;
+  const hasSlack = !!(mailbox?.slackBotToken && mailbox?.slackAlertChannel);
+  const hasGoogleChat = !!mailbox?.googleChatWebhookUrl;
+  if (!mailbox || (!hasSlack && !hasGoogleChat)) return;
 
   const failedMailboxes: { id: number; name: string; slug: string; error: string }[] = [];
 
@@ -75,37 +78,61 @@ export const checkAssignedTicketResponseTimes = async (now = new Date()) => {
 
     if (!overdueAssignedConversations.length) return { success: true, skipped: "no_overdue" };
 
-    const slackUsersByEmail = await getSlackUsersByEmail(mailbox.slackBotToken);
+    if (hasSlack) {
+      const slackUsersByEmail = await getSlackUsersByEmail(mailbox.slackBotToken!);
 
-    const blocks: KnownBlock[] = [
-      {
-        type: "section" as const,
-        text: {
-          type: "mrkdwn",
-          text: [
-            `🚨 *${overdueAssignedConversations.length} assigned tickets have been waiting over 24 hours without a response*\n`,
-            ...overdueAssignedConversations.slice(0, 10).map((conversation) => {
-              const subject = conversation.subject;
-              const assignee = usersById[conversation.assignedToId!];
-              const assigneeEmail = assignee?.email;
-              const slackUserId = assigneeEmail ? slackUsersByEmail.get(assigneeEmail) : undefined;
-              const mention = slackUserId ? `<@${slackUserId}>` : assignee?.displayName || assignee?.email || "Unknown";
-              const timeSinceLastReply = formatDuration(conversation.lastUserEmailCreatedAt!);
-              return `• <${getBaseUrl()}/conversations?id=${conversation.slug}|${subject?.replace(/\|<>/g, "") ?? "No subject"}> (Assigned to ${mention}, ${timeSinceLastReply} since last reply)`;
-            }),
-            ...(overdueAssignedConversations.length > 10
-              ? [`(and ${overdueAssignedConversations.length - 10} more)`]
-              : []),
-          ].join("\n"),
+      const blocks: KnownBlock[] = [
+        {
+          type: "section" as const,
+          text: {
+            type: "mrkdwn",
+            text: [
+              `🚨 *${overdueAssignedConversations.length} assigned tickets have been waiting over 24 hours without a response*\n`,
+              ...overdueAssignedConversations.slice(0, 10).map((conversation) => {
+                const subject = conversation.subject;
+                const assignee = usersById[conversation.assignedToId!];
+                const assigneeEmail = assignee?.email;
+                const slackUserId = assigneeEmail ? slackUsersByEmail.get(assigneeEmail) : undefined;
+                const mention = slackUserId
+                  ? `<@${slackUserId}>`
+                  : assignee?.displayName || assignee?.email || "Unknown";
+                const timeSinceLastReply = formatDuration(conversation.lastUserEmailCreatedAt!);
+                return `• <${getBaseUrl()}/conversations?id=${conversation.slug}|${subject?.replace(/\|<>/g, "") ?? "No subject"}> (Assigned to ${mention}, ${timeSinceLastReply} since last reply)`;
+              }),
+              ...(overdueAssignedConversations.length > 10
+                ? [`(and ${overdueAssignedConversations.length - 10} more)`]
+                : []),
+            ].join("\n"),
+          },
         },
-      },
-    ];
+      ];
 
-    await postSlackMessage(mailbox.slackBotToken, {
-      channel: mailbox.slackAlertChannel,
-      text: `Assigned Ticket Response Time Alert for ${mailbox.name}`,
-      blocks,
-    });
+      await postSlackMessage(mailbox.slackBotToken!, {
+        channel: mailbox.slackAlertChannel!,
+        text: `Assigned Ticket Response Time Alert for ${mailbox.name}`,
+        blocks,
+      });
+    }
+
+    if (hasGoogleChat) {
+      const lines = [
+        `🚨 *${overdueAssignedConversations.length} assigned tickets have been waiting over 24 hours without a response*`,
+        "",
+        ...overdueAssignedConversations.slice(0, 10).map((conversation) => {
+          const subject = conversation.subject ?? "No subject";
+          const assignee = usersById[conversation.assignedToId!];
+          const mention = assignee?.displayName || assignee?.email || "Unknown";
+          const timeSinceLastReply = formatDuration(conversation.lastUserEmailCreatedAt!);
+          const url = `${getBaseUrl()}/conversations?id=${conversation.slug}`;
+          return `• <${url}|${subject}> (Assigned to ${mention}, ${timeSinceLastReply} since last reply)`;
+        }),
+        ...(overdueAssignedConversations.length > 10
+          ? [`(and ${overdueAssignedConversations.length - 10} more)`]
+          : []),
+      ];
+
+      await postGoogleChatMessage(mailbox.googleChatWebhookUrl!, lines.join("\n"));
+    }
   } catch (error) {
     failedMailboxes.push({
       id: mailbox.id,

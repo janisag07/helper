@@ -1,9 +1,10 @@
 import { KnownBlock } from "@slack/web-api";
-import { and, desc, eq, gt, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { getBaseUrl } from "@/components/constants";
 import { db } from "@/db/client";
 import { conversations, mailboxes, platformCustomers } from "@/db/schema";
 import { formatDuration } from "@/jobs/checkAssignedTicketResponseTimes";
+import { postGoogleChatMessage } from "@/lib/googleChat/client";
 import { postSlackMessage } from "@/lib/slack/client";
 
 export const checkVipResponseTimes = async () => {
@@ -12,13 +13,16 @@ export const checkVipResponseTimes = async () => {
       isNotNull(mailboxes.vipThreshold),
       isNotNull(mailboxes.vipExpectedResponseHours),
       isNotNull(mailboxes.vipChannelId),
-      isNotNull(mailboxes.slackBotToken),
+      or(isNotNull(mailboxes.slackBotToken), isNotNull(mailboxes.googleChatWebhookUrl)),
     ),
   });
 
   if (!mailboxesList.length) return;
 
   for (const mailbox of mailboxesList) {
+    const hasSlack = !!mailbox.slackBotToken;
+    const hasGoogleChat = !!mailbox.googleChatWebhookUrl;
+
     const overdueVipConversations = await db
       .select({
         name: platformCustomers.name,
@@ -44,32 +48,40 @@ export const checkVipResponseTimes = async () => {
 
     if (!overdueVipConversations.length) continue;
 
-    const blocks: KnownBlock[] = [
-      {
-        type: "section" as const,
-        text: {
-          type: "mrkdwn",
-          text: [
-            `🚨 *${overdueVipConversations.length} ${overdueVipConversations.length === 1 ? "VIP" : "VIPs"} ${overdueVipConversations.length === 1 ? "has" : "have"} been waiting over ${
-              mailbox.vipExpectedResponseHours ?? 0
-            } ${mailbox.vipExpectedResponseHours === 1 ? "hour" : "hours"}*\n`,
-            ...overdueVipConversations
-              .slice(0, 10)
-              .map(
-                (conversation) =>
-                  `• <${getBaseUrl()}/conversations?id=${conversation.slug}|${conversation.subject?.replace(/\|<>/g, "") ?? "No subject"}> (${conversation.name}, ${formatDuration(conversation.lastUserEmailCreatedAt!)} since last reply)`,
-              ),
-            ...(overdueVipConversations.length > 10 ? [`(and ${overdueVipConversations.length - 10} more)`] : []),
-          ].join("\n"),
-        },
-      },
-    ];
+    const alertText = `🚨 *${overdueVipConversations.length} ${overdueVipConversations.length === 1 ? "VIP" : "VIPs"} ${overdueVipConversations.length === 1 ? "has" : "have"} been waiting over ${
+      mailbox.vipExpectedResponseHours ?? 0
+    } ${mailbox.vipExpectedResponseHours === 1 ? "hour" : "hours"}*`;
 
-    await postSlackMessage(mailbox.slackBotToken!, {
-      channel: mailbox.vipChannelId!,
-      text: `VIP Response Time Alert for ${mailbox.name}`,
-      blocks,
-    });
+    const conversationLines = overdueVipConversations.slice(0, 10).map(
+      (conversation) =>
+        `• <${getBaseUrl()}/conversations?id=${conversation.slug}|${conversation.subject?.replace(/\|<>/g, "") ?? "No subject"}> (${conversation.name}, ${formatDuration(conversation.lastUserEmailCreatedAt!)} since last reply)`,
+    );
+
+    const overflowLine =
+      overdueVipConversations.length > 10 ? [`(and ${overdueVipConversations.length - 10} more)`] : [];
+
+    if (hasSlack) {
+      const blocks: KnownBlock[] = [
+        {
+          type: "section" as const,
+          text: {
+            type: "mrkdwn",
+            text: [alertText + "\n", ...conversationLines, ...overflowLine].join("\n"),
+          },
+        },
+      ];
+
+      await postSlackMessage(mailbox.slackBotToken!, {
+        channel: mailbox.vipChannelId!,
+        text: `VIP Response Time Alert for ${mailbox.name}`,
+        blocks,
+      });
+    }
+
+    if (hasGoogleChat) {
+      const lines = [alertText, "", ...conversationLines, ...overflowLine];
+      await postGoogleChatMessage(mailbox.googleChatWebhookUrl!, lines.join("\n"));
+    }
   }
 
   return { success: true };
